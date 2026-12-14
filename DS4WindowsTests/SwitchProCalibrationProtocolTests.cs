@@ -55,6 +55,26 @@ public sealed class SwitchProCalibrationProtocolTests
     }
 
     [TestMethod]
+    public void ReplyBehindStandardReportsInOneUsbReadIsFound()
+    {
+        // HidClass returns several queued 64-byte USB reports per read; the
+        // reply must be found even when 0x30 reports precede it.
+        var device = new FakePro { Stride = 64 };
+        byte[] chunk = new byte[64 * 3];
+        chunk[0] = 0x30;
+        chunk[64] = 0x30;
+        byte[] valid = SpiReply(0x603D, Stick(false));
+        valid.CopyTo(chunk, 128);
+        device.Replies.Enqueue(chunk);
+
+        byte[] reply = device.Subcommand(0x10, Request(0x603D, 9), 5, true);
+        Assert.IsNotNull(reply);
+        Assert.AreEqual(64, reply.Length);
+        CollectionAssert.AreEqual(valid, reply[..valid.Length]);
+        Assert.AreEqual(1, device.ReadCalls);
+    }
+
+    [TestMethod]
     public void OrdinaryAckStillRequiresBothReportIdAndSubcommand()
     {
         var device = new FakePro();
@@ -537,6 +557,8 @@ public sealed class SwitchProCalibrationProtocolTests
         }
 
         protected override long SubcommandTimestampMilliseconds => now;
+        internal int Stride;
+        protected override int SubcommandReportStride => Stride;
         protected override bool WriteRumbleReport(byte[] report)
         {
             if (RumbleException != null) throw RumbleException;

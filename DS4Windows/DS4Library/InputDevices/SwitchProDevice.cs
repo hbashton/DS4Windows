@@ -946,13 +946,32 @@ namespace DS4Windows.InputDevices
                 if (count <= 0 || count > report.Length)
                     break;
 
-                if (SwitchProCalibrationProtocol.IsMatchingReply(subcommand,
-                        tmpBuffer.AsSpan(0, (int)bufLen), report.AsSpan(0, count)))
-                    return report.AsSpan(0, count).ToArray();
+                // HidClass fills a read buffer with as many queued input
+                // reports as fit. On USB the Pro Controller's reports are 64
+                // bytes, so one 362-byte read can return up to five of them,
+                // and the 0x21 reply is often behind one or more 0x30 reports.
+                // Inspect each report in the transfer, not only the first.
+                int stride = SubcommandReportStride;
+                if (stride <= 0 || stride >= count || count % stride != 0)
+                    stride = count;
+
+                for (int offset = 0; offset < count; offset += stride)
+                {
+                    if (SwitchProCalibrationProtocol.IsMatchingReply(subcommand,
+                            tmpBuffer.AsSpan(0, (int)bufLen), report.AsSpan(offset, stride)))
+                        return report.AsSpan(offset, stride).ToArray();
+                }
             }
 
             return null;
         }
+
+        /// <summary>
+        /// Size of one input report as reported by the HID descriptor, used to
+        /// split multi-report reads. Zero means "treat each read as one report".
+        /// </summary>
+        protected virtual int SubcommandReportStride =>
+            hDevice?.Capabilities?.InputReportByteLength ?? 0;
 
         protected virtual bool SubmitSubcommandReport(byte[] report)
         {

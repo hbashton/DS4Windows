@@ -55,6 +55,26 @@ public sealed class SwitchProCalibrationProtocolTests
     }
 
     [TestMethod]
+    public void ReplyBehindStandardReportsInOneUsbReadIsFound()
+    {
+        // HidClass returns several queued 64-byte USB reports per read; the
+        // reply must be found even when 0x30 reports precede it.
+        var device = new FakePro { Stride = 64 };
+        byte[] chunk = new byte[64 * 3];
+        chunk[0] = 0x30;
+        chunk[64] = 0x30;
+        byte[] valid = SpiReply(0x603D, Stick(false));
+        valid.CopyTo(chunk, 128);
+        device.Replies.Enqueue(chunk);
+
+        byte[] reply = device.Subcommand(0x10, Request(0x603D, 9), 5, true);
+        Assert.IsNotNull(reply);
+        Assert.AreEqual(64, reply.Length);
+        CollectionAssert.AreEqual(valid, reply[..valid.Length]);
+        Assert.AreEqual(1, device.ReadCalls);
+    }
+
+    [TestMethod]
     public void OrdinaryAckStillRequiresBothReportIdAndSubcommand()
     {
         var device = new FakePro();
@@ -157,7 +177,19 @@ public sealed class SwitchProCalibrationProtocolTests
 
         Assert.ThrowsException<IOException>(device.CalibrationData);
         Assert.AreEqual(3, device.SpiAddresses.Count(address => address == 0x603D));
-        Assert.AreEqual(4, device.Writes.Count);
+        // Unanswered user-magic reads are retried (3) before factory (3).
+        Assert.AreEqual(zeroData ? 4 : 6, device.Writes.Count);
+    }
+
+    [TestMethod]
+    public void DroppedUserMagicReplyIsRetriedInsteadOfFallingBackToFactory()
+    {
+        var device = CalibratedDevice(user: true);
+        int magicWrites = 0;
+        device.RejectAddress = address => address == 0x8010 && magicWrites++ == 0;
+        device.CalibrationData();
+        Assert.AreEqual(2, device.SpiAddresses.Count(address => address == 0x8010));
+        Assert.AreEqual(0, device.SpiAddresses.Count(address => address == 0x603D));
     }
 
     [TestMethod]
@@ -314,8 +346,22 @@ public sealed class SwitchProCalibrationProtocolTests
         Assert.AreEqual(5, usbCommands.Length);
         CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 2, 4 },
             usbCommands.Select(report => report[1]).ToArray());
-        Assert.AreEqual((byte)0x03, device.Writes[0][10]);
-        Assert.AreEqual((byte)0x3F, device.Writes[0][11]);
+        // Handshake happens before any subcommand, as in hid-nintendo.
+        Assert.AreEqual((byte)0x80, device.Writes[0][0]);
+    }
+
+    [TestMethod]
+    public void UsbHandshakeWaitsForEachReplyBeforeNextCommand()
+    {
+        var device = CalibratedDevice(user: false);
+        device.UseUsb();
+        device.AutoAcknowledgeCommands = true;
+        device.SetOperational();
+        // Each 0x80 write (except 0x04) must be followed by a read before the next write.
+        int[] usbWriteIndices = device.Writes.Select((w, i) => (w, i))
+            .Where(x => x.w[0] == 0x80).Select(x => x.i).ToArray();
+        Assert.AreEqual(5, usbWriteIndices.Length);
+        Assert.IsTrue(device.ReadCalls >= 4);
     }
 
     [DataTestMethod]
@@ -522,6 +568,10 @@ public sealed class SwitchProCalibrationProtocolTests
             {
                 Replies.Enqueue(Ack(report[10]));
             }
+            else if (AutoAcknowledgeCommands && report[0] == 0x80 && report[1] != 0x04 && AcceptWrite)
+            {
+                Replies.Enqueue(new byte[] { 0x81, report[1] });
+            }
             return AcceptWrite;
         }
 
@@ -537,6 +587,8 @@ public sealed class SwitchProCalibrationProtocolTests
         }
 
         protected override long SubcommandTimestampMilliseconds => now;
+        internal int Stride;
+        protected override int SubcommandReportStride => Stride;
         protected override bool WriteRumbleReport(byte[] report)
         {
             if (RumbleException != null) throw RumbleException;

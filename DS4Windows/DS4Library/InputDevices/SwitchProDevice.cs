@@ -817,40 +817,67 @@ namespace DS4Windows.InputDevices
 
         private void RunUSBSetup()
         {
-            bool result;
-            //byte[] tmpReport = new byte[INPUT_REPORT_LEN];
+            // Follow hid-nintendo (Linux): send each USB command and wait for
+            // its 0x81 reply before sending the next. Firing them back to back
+            // lets the controller drop later commands, notably 0x80 0x04; it
+            // then keeps its USB HID timeout and goes silent a few seconds
+            // after setup (calibration fails, or the input thread starves).
+            SendUsbCommand(0x01, waitForReply: true);  // status / MAC
+            SendUsbCommand(0x02, waitForReply: true);  // handshake
+            SendUsbCommand(0x03, waitForReply: true);  // 3 Mbit baud rate
+            SendUsbCommand(0x02, waitForReply: true);  // handshake at new rate
+            SendUsbCommand(0x04, waitForReply: false); // USB HID only, no timeout
+            Thread.Sleep(50);
+        }
 
-            byte[] modeSwitchCommand = new byte[] { 0x3F };
-            Subcommand(0x03, modeSwitchCommand, 1, checkResponse: true);
-
+        private bool SendUsbCommand(byte command, bool waitForReply)
+        {
+            const int USB_REPLY_TIMEOUT = 1000;
+            const int USB_ATTEMPTS = 3;
             byte[] data = new byte[64];
-            data[0] = 0x80; data[1] = 0x01;
-            //result = hidDevice.WriteAsyncOutputReportViaInterrupt(data);
-            result = SubmitSetupReport(data);
-            //Array.Clear(tmpReport, 0 , 64);
-            //res = hidDevice.ReadWithFileStream(tmpReport);
-            //Console.WriteLine("TEST BYTE: {0}", tmpReport[2]);
+            data[0] = 0x80; data[1] = command;
+            byte[] report = new byte[INPUT_REPORT_LEN];
 
-            data[0] = 0x80; data[1] = 0x02; // USB Pairing
-            //result = hidDevice.WriteOutputReportViaControl(data);
-            //Thread.Sleep(2000);
-            //Thread.Sleep(1000);
-            result = SubmitSetupReport(data);
+            for (int attempt = 0; attempt < USB_ATTEMPTS; attempt++)
+            {
+                if (!SubmitSetupReport(data))
+                    continue;
+                if (!waitForReply)
+                    return true;
 
-            data[0] = 0x80; data[1] = 0x03; // 3Mbit baud rate
-            //result = hidDevice.WriteAsyncOutputReportViaInterrupt(data);
-            result = SubmitSetupReport(data);
-            //Thread.Sleep(2000);
+                long started = SubcommandTimestampMilliseconds;
+                while (true)
+                {
+                    long remaining = USB_REPLY_TIMEOUT - (SubcommandTimestampMilliseconds - started);
+                    if (remaining <= 0)
+                        break;
 
-            data[0] = 0x80; data[1] = 0x02; // Handshake at new baud rate
-            result = SubmitSetupReport(data);
-            //Thread.Sleep(1000);
-            //result = hidDevice.WriteOutputReportViaInterrupt(command, 500);
-            //Thread.Sleep(2000);
+                    Array.Clear(report);
+                    int count;
+                    try
+                    {
+                        count = ReadSubcommandReport(report, (uint)remaining);
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        throw new System.IO.IOException("Switch Pro USB setup read transport is unavailable.", ex);
+                    }
+                    if (count <= 0 || count > report.Length)
+                        break;
 
-            data[0] = 0x80; data[1] = 0x4; // Prevent HID timeout
-            result = SubmitSetupReport(data);
-            //result = hidDevice.WriteOutputReportViaInterrupt(command, 500);
+                    int stride = SubcommandReportStride;
+                    if (stride <= 0 || stride >= count || count % stride != 0)
+                        stride = count;
+                    for (int offset = 0; offset + 1 < count; offset += stride)
+                    {
+                        if (report[offset] == 0x81 && report[offset + 1] == command)
+                            return true;
+                    }
+                }
+            }
+
+            AppLogger.LogToGui($"Switch Pro USB command 0x80 0x{command:X2} got no reply", true);
+            return false;
         }
 
         // Deprecated method. Leave a stub for now
@@ -946,13 +973,32 @@ namespace DS4Windows.InputDevices
                 if (count <= 0 || count > report.Length)
                     break;
 
-                if (SwitchProCalibrationProtocol.IsMatchingReply(subcommand,
-                        tmpBuffer.AsSpan(0, (int)bufLen), report.AsSpan(0, count)))
-                    return report.AsSpan(0, count).ToArray();
+                // HidClass fills a read buffer with as many queued input
+                // reports as fit. On USB the Pro Controller's reports are 64
+                // bytes, so one 362-byte read can return up to five of them,
+                // and the 0x21 reply is often behind one or more 0x30 reports.
+                // Inspect each report in the transfer, not only the first.
+                int stride = SubcommandReportStride;
+                if (stride <= 0 || stride >= count || count % stride != 0)
+                    stride = count;
+
+                for (int offset = 0; offset < count; offset += stride)
+                {
+                    if (SwitchProCalibrationProtocol.IsMatchingReply(subcommand,
+                            tmpBuffer.AsSpan(0, (int)bufLen), report.AsSpan(offset, stride)))
+                        return report.AsSpan(offset, stride).ToArray();
+                }
             }
 
             return null;
         }
+
+        /// <summary>
+        /// Size of one input report as reported by the HID descriptor, used to
+        /// split multi-report reads. Zero means "treat each read as one report".
+        /// </summary>
+        protected virtual int SubcommandReportStride =>
+            hDevice?.Capabilities?.InputReportByteLength ?? 0;
 
         protected virtual bool SubmitSubcommandReport(byte[] report)
         {
@@ -1053,6 +1099,13 @@ namespace DS4Windows.InputDevices
             //    string.Concat(buffer.Select(i => string.Format("{0:x2} ", i))));
         }
 
+        private void LogStickCalibrationSource(string stick, bool user)
+        {
+            if (hDevice?.Capabilities == null)
+                return; // unit-test fakes have no native device
+            AppLogger.LogToGui($"Switch Pro {MacAddress}: using {(user ? "user" : "factory")} calibration for {stick} stick", false);
+        }
+
         public void CalibrationData()
         {
             const int SPI_RESP_OFFSET = 20;
@@ -1069,6 +1122,7 @@ namespace DS4Windows.InputDevices
                 0x8010, 0x8012, 0x603D, 9,
                 (reply, user) => SwitchProCalibrationProtocol.IsValidStick(reply, false, user),
                 out bool foundUserCalib);
+            LogStickCalibrationSource("left", foundUserCalib);
 
             leftStickCalib[0] = (ushort)(((tmpBuffer[1 + SPI_RESP_OFFSET] << 8) & 0xF00) | tmpBuffer[0 + SPI_RESP_OFFSET]); // X Axis Max above center
             leftStickCalib[1] = (ushort)((tmpBuffer[2 + SPI_RESP_OFFSET] << 4) | (tmpBuffer[1 + SPI_RESP_OFFSET] >> 4)); // Y Axis Max above center
@@ -1115,6 +1169,7 @@ namespace DS4Windows.InputDevices
                 0x801B, 0x801D, 0x6046, 9,
                 (reply, user) => SwitchProCalibrationProtocol.IsValidStick(reply, true, user),
                 out foundUserCalib);
+            LogStickCalibrationSource("right", foundUserCalib);
 
             rightStickCalib[2] = (ushort)(((tmpBuffer[1 + SPI_RESP_OFFSET] << 8) & 0xF00) | tmpBuffer[0 + SPI_RESP_OFFSET]); // X Axis Center
             rightStickCalib[3] = (ushort)((tmpBuffer[2 + SPI_RESP_OFFSET] << 4) | (tmpBuffer[1 + SPI_RESP_OFFSET] >> 4)); // Y Axis Center

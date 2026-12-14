@@ -334,8 +334,22 @@ public sealed class SwitchProCalibrationProtocolTests
         Assert.AreEqual(5, usbCommands.Length);
         CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 2, 4 },
             usbCommands.Select(report => report[1]).ToArray());
-        Assert.AreEqual((byte)0x03, device.Writes[0][10]);
-        Assert.AreEqual((byte)0x3F, device.Writes[0][11]);
+        // Handshake happens before any subcommand, as in hid-nintendo.
+        Assert.AreEqual((byte)0x80, device.Writes[0][0]);
+    }
+
+    [TestMethod]
+    public void UsbHandshakeWaitsForEachReplyBeforeNextCommand()
+    {
+        var device = CalibratedDevice(user: false);
+        device.UseUsb();
+        device.AutoAcknowledgeCommands = true;
+        device.SetOperational();
+        // Each 0x80 write (except 0x04) must be followed by a read before the next write.
+        int[] usbWriteIndices = device.Writes.Select((w, i) => (w, i))
+            .Where(x => x.w[0] == 0x80).Select(x => x.i).ToArray();
+        Assert.AreEqual(5, usbWriteIndices.Length);
+        Assert.IsTrue(device.ReadCalls >= 4);
     }
 
     [DataTestMethod]
@@ -541,6 +555,10 @@ public sealed class SwitchProCalibrationProtocolTests
             else if (AutoAcknowledgeCommands && report[0] == 0x01 && AcceptWrite)
             {
                 Replies.Enqueue(Ack(report[10]));
+            }
+            else if (AutoAcknowledgeCommands && report[0] == 0x80 && report[1] != 0x04 && AcceptWrite)
+            {
+                Replies.Enqueue(new byte[] { 0x81, report[1] });
             }
             return AcceptWrite;
         }

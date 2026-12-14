@@ -177,7 +177,19 @@ public sealed class SwitchProCalibrationProtocolTests
 
         Assert.ThrowsException<IOException>(device.CalibrationData);
         Assert.AreEqual(3, device.SpiAddresses.Count(address => address == 0x603D));
-        Assert.AreEqual(4, device.Writes.Count);
+        // Unanswered user-magic reads are retried (3) before factory (3).
+        Assert.AreEqual(zeroData ? 4 : 6, device.Writes.Count);
+    }
+
+    [TestMethod]
+    public void DroppedUserMagicReplyIsRetriedInsteadOfFallingBackToFactory()
+    {
+        var device = CalibratedDevice(user: true);
+        int magicWrites = 0;
+        device.RejectAddress = address => address == 0x8010 && magicWrites++ == 0;
+        device.CalibrationData();
+        Assert.AreEqual(2, device.SpiAddresses.Count(address => address == 0x8010));
+        Assert.AreEqual(0, device.SpiAddresses.Count(address => address == 0x603D));
     }
 
     [TestMethod]

@@ -1099,6 +1099,13 @@ namespace DS4Windows.InputDevices
             //    string.Concat(buffer.Select(i => string.Format("{0:x2} ", i))));
         }
 
+        private void LogStickCalibrationSource(string stick, bool user)
+        {
+            if (hDevice?.Capabilities == null)
+                return; // unit-test fakes have no native device
+            AppLogger.LogToGui($"Switch Pro {MacAddress}: using {(user ? "user" : "factory")} calibration for {stick} stick", false);
+        }
+
         public void CalibrationData()
         {
             const int SPI_RESP_OFFSET = 20;
@@ -1115,6 +1122,7 @@ namespace DS4Windows.InputDevices
                 0x8010, 0x8012, 0x603D, 9,
                 (reply, user) => SwitchProCalibrationProtocol.IsValidStick(reply, false, user),
                 out bool foundUserCalib);
+            LogStickCalibrationSource("left", foundUserCalib);
 
             leftStickCalib[0] = (ushort)(((tmpBuffer[1 + SPI_RESP_OFFSET] << 8) & 0xF00) | tmpBuffer[0 + SPI_RESP_OFFSET]); // X Axis Max above center
             leftStickCalib[1] = (ushort)((tmpBuffer[2 + SPI_RESP_OFFSET] << 4) | (tmpBuffer[1 + SPI_RESP_OFFSET] >> 4)); // Y Axis Max above center
@@ -1161,6 +1169,7 @@ namespace DS4Windows.InputDevices
                 0x801B, 0x801D, 0x6046, 9,
                 (reply, user) => SwitchProCalibrationProtocol.IsValidStick(reply, true, user),
                 out foundUserCalib);
+            LogStickCalibrationSource("right", foundUserCalib);
 
             rightStickCalib[2] = (ushort)(((tmpBuffer[1 + SPI_RESP_OFFSET] << 8) & 0xF00) | tmpBuffer[0 + SPI_RESP_OFFSET]); // X Axis Center
             rightStickCalib[3] = (ushort)((tmpBuffer[2 + SPI_RESP_OFFSET] << 4) | (tmpBuffer[1 + SPI_RESP_OFFSET] >> 4)); // Y Axis Center

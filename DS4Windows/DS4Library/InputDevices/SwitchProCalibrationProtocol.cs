@@ -42,13 +42,14 @@ namespace DS4Windows.InputDevices
             Func<byte[], bool, bool> isValid, out bool userCalibration)
         {
             userCalibration = false;
-            byte[] magic = readSpi(userMagicAddress, 2);
-            if (IsMatchingReply(0x10, CreateSpiRequest(userMagicAddress, 2), magic) &&
+            // A lost reply must not silently demote valid user calibration to
+            // factory data (visible as stick drift), so retry these reads too.
+            byte[] magic = ReadWithRetry(readSpi, userMagicAddress, 2);
+            if (magic != null &&
                 magic[SpiDataOffset] == 0xB2 && magic[SpiDataOffset + 1] == 0xA1)
             {
-                byte[] user = readSpi(userAddress, count);
-                if (IsMatchingReply(0x10, CreateSpiRequest(userAddress, count), user) &&
-                    isValid(user, true))
+                byte[] user = ReadWithRetry(readSpi, userAddress, count);
+                if (user != null && isValid(user, true))
                 {
                     userCalibration = true;
                     return user;
@@ -60,15 +61,33 @@ namespace DS4Windows.InputDevices
             for (int attempt = 0; attempt < MaximumCalibrationAttempts; attempt++)
             {
                 byte[] factory = readSpi(factoryAddress, count);
-                if (IsMatchingReply(0x10, CreateSpiRequest(factoryAddress, count), factory) &&
-                    isValid(factory, false))
-                    return factory;
+                if (IsMatchingReply(0x10, CreateSpiRequest(factoryAddress, count), factory))
+                {
+                    if (isValid(factory, false))
+                        return factory;
+                    DS4Windows.AppLogger.LogToGui($"Switch Pro calibration at SPI 0x{factoryAddress:X4} rejected as invalid: " +
+                        Convert.ToHexString(factory, SpiDataOffset, count), true);
+                }
             }
 
             // StartUpdate already turns an IOException into normal device
             // removal before either the input or rumble worker is started.
             throw new IOException($"Switch Pro calibration at SPI 0x{factoryAddress:X4} " +
                 "was unavailable or invalid after bounded retries.");
+        }
+
+        private static byte[] ReadWithRetry(Func<ushort, byte, byte[]> readSpi,
+            ushort address, byte count)
+        {
+            byte[] request = CreateSpiRequest(address, count);
+            for (int attempt = 0; attempt < MaximumCalibrationAttempts; attempt++)
+            {
+                byte[] reply = readSpi(address, count);
+                if (IsMatchingReply(0x10, request, reply))
+                    return reply;
+            }
+
+            return null;
         }
 
         internal static bool IsValidStick(ReadOnlySpan<byte> report,
